@@ -67,3 +67,16 @@ test('validated existing status snapshot forwards only sanitized additions',asyn
     {request:async()=>({status:200,body:raw})},'a'.repeat(32),signal);
   assert.equal(result.dona.inputTokens,12);assert.ok(!JSON.stringify(result).includes('PRIVATE'));
 });
+test('experimental idle field keeps the existing bounds, local-only and CSRF enforcement',()=>{
+  const {secureRequest:secure}=require('../.local/release-011/payload/plugin/index.js');
+  const {validWaitChange}=require('../.local/release-011/payload/plugin/lib/wait-settings.cjs');
+  for(const value of [30,300,600])assert.equal(validWaitChange({stream_idle_timeout_seconds:value}),true);
+  for(const value of [29,601,30.5,'300',true,NaN])assert.equal(validWaitChange({stream_idle_timeout_seconds:value}),false);
+  const token='synthetic-test-token-only';
+  const req=request({method:'POST',path:'/wait-settings',body:{stream_idle_timeout_seconds:450},session:{csrfToken:token}});
+  req.headers['content-type']='application/json';
+  let next=false;const denied=response();secure(req,denied,()=>next=true);assert.equal(next,false);assert.equal(denied.statusCode,403);
+  req.headers['x-csrf-token']=token;secure(req,response(),()=>next=true);assert.equal(next,true);
+  next=false;req.body={stream_idle_timeout_seconds:601};const invalid=response();secure(req,invalid,()=>next=true);
+  assert.equal(next,false);assert.equal(invalid.statusCode,400);
+});

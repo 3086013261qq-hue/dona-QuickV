@@ -108,7 +108,7 @@ def patch_extension(data):
     return s.encode("utf-8")
 
 
-def build(installer, output):
+def build(installer, output, *, stream_idle=False):
     source, original = load_release(installer)
     release = copy.deepcopy(original)
     assets = {name: verified(meta) for name, meta in release["files"].items()}
@@ -122,13 +122,17 @@ def build(installer, output):
     overlay = overlay_files(release)
     before = copy.deepcopy(overlay)
     patch_application(overlay)
+    revision = '0.1.1' if stream_idle else REVISION
+    if stream_idle:
+        from stream_policy import integrate
+        integrate(assets, overlay, original, before, verified=verified, digest=digest, replace=replace)
     # Keep upstream version/revision markers for its existing compatibility checks.
     packed = pack_overlay(overlay)
     release['appOverlayBase64'] = base64.b64encode(packed).decode('ascii')
     release['codeBundle']['appOverlay'].update(size=len(packed), sha256=digest(packed), unpackedSize=sum(len(d) for d, _ in overlay.values()))
     for name, data in assets.items():
         release['files'][name] = dict(size=len(data), sha256=digest(data), base64=base64.b64encode(data).decode('ascii'), mode=original['files'].get(name, {}).get('mode', 0o644))
-    release['donaRevision'] = REVISION
+    release['donaRevision'] = revision
     start = source.index('const RELEASE = ') + len('const RELEASE = ')
     _, length = json.JSONDecoder().raw_decode(source[start:])
     literal = json.dumps(release, ensure_ascii=False, separators=(',', ':'))
@@ -136,7 +140,7 @@ def build(installer, output):
     # Only RELEASE differs: no installer code, authentication or retry rewrites.
     assert built[:start] == source[:start] and built[start + len(literal):] == source[start + length:]
     output.mkdir(parents=True, exist_ok=True)
-    filename = 'install-quick-v-0.6.5-dona-' + REVISION + '.cjs'
+    filename = 'install-quick-v-0.6.5-dona-' + revision + '.cjs'
     (output / filename).write_bytes(built.encode('utf-8'))
     # Inspection tree is private. Never commit any extracted upstream source.
     for name, data in assets.items():
@@ -153,7 +157,7 @@ def build(installer, output):
     for doc in ['installation.md', 'third-party-notices.md', 'testing.md']:
         if (ROOT / 'docs' / doc).exists():
             (output / doc).write_bytes((ROOT / 'docs' / doc).read_bytes())
-    report = dict(upstreamVersion='0.6.5', donaRevision=REVISION,
+    report = dict(upstreamVersion='0.6.5', donaRevision=revision,
         upstreamInstallerSha256=digest(Path(installer).read_bytes()), installerSha256=digest((output / filename).read_bytes()),
         changedEmbedded=[n for n, d in assets.items() if n not in original['files'] or digest(d) != original['files'][n]['sha256']],
         changedApplication=[n for n, d in overlay.items() if n not in before or d != before[n]],
@@ -164,7 +168,7 @@ def build(installer, output):
     deliverables = [filename, 'dona-broadcast.js', 'UPSTREAM-LICENSE', 'build-report.json', 'installation.md', 'third-party-notices.md', 'testing.md']
     sums = {name: digest((output / name).read_bytes()) for name in deliverables if (output / name).exists()}
     (output / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for name, sha in sums.items()), encoding='utf-8')
-    with zipfile.ZipFile(output / 'quick-v-0.6.5-dona-0.1.0-private.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(output / f'quick-v-0.6.5-dona-{revision}-private.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for name in [*sums, 'SHA256SUMS']:
             item = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             item.compress_type = zipfile.ZIP_DEFLATED

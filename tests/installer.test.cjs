@@ -4,8 +4,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const root=path.resolve(__dirname,'..');
-const installer=require('../.local/beta/install-dona.cjs'); // Our deployment entry, never the upstream installer.
-const capsule=require('../.local/beta/dona-maintenance.json');
+const installer=require('../.local/beta-011/install-dona.cjs'); // Our deployment entry, never the upstream installer.
+const capsule=require('../.local/beta-011/dona-maintenance.json');
 const {hash,classify,transaction,target,run}=installer;
 const upstreamRoots={plugin:'payload/plugin',extension:'payload/extension',app:'overlay/app'};
 async function fixture(t,kind='upstream'){
@@ -49,6 +49,46 @@ test('original 0.6.5 upgrades in place without downloading runtime or invoking f
 test('same version is a no-op and needs no installer download',async t=>{
   const data=await fixture(t,'dona');const d=deps(data);
   assert.equal(await run('install',d),'dona');assert.deepEqual(d.downloads,['dona-maintenance.json']);assert.equal(d.locks,0);
+});
+async function previousFixture(t) {
+  const data=await fixture(t,'dona');
+  const changes=Object.fromEntries(Object.entries(capsule.rollback).map(([n,m])=>[n,m===null?null:Buffer.from(m.base64,'base64')]));
+  const expected=Object.fromEntries(Object.keys(changes).map(n=>[n,capsule.install[n].sha256]));
+  await transaction(data,changes,expected);assert.equal(await classify(data,capsule),'previous');
+  return data;
+}
+test('accepted beta.2 upgrades offline with existing runtime and preserves every user file',async t=>{
+  const data=await previousFixture(t),d=deps(data);
+  await fs.writeFile(path.join(data,'quick-v-state/settings.json'),JSON.stringify({stream_idle_timeout_seconds:450,example:'synthetic'}));
+  const before=await fs.readFile(path.join(data,'quick-v-state/settings.json'));
+  assert.equal(await run('install',d),'dona');assert.equal(d.spawns,0);
+  assert.equal(d.downloads.length,2);assert.ok(d.downloads.every(n=>!n.endsWith('.bin')));
+  assert.deepEqual(await fs.readFile(path.join(data,'quick-v-state/settings.json')),before);
+  assert.equal(await run('rollback',d),'previous');assert.equal(await classify(data,capsule),'previous');
+  for(const [n,sha] of Object.entries(capsule.previous.files))assert.equal(installer.hash(await fs.readFile(await target(data,n))),sha,n);
+  assert.deepEqual(await fs.readFile(path.join(data,'quick-v-state/settings.json')),before);
+  const count=d.downloads.length;await run('rollback',d);assert.equal(d.downloads.length,count+1);
+  assert.equal(await run('install',d),'dona');
+});
+test('beta.2 can still restore the unmodified upstream after a rollback',async t=>{
+  const data=await previousFixture(t);assert.equal(await run('restore',deps(data)),'upstream');
+  assert.equal(await classify(data,capsule),'upstream');
+});
+test('failed beta.2 upgrade and failed rollback each restore their exact starting version',async t=>{
+  const data=await previousFixture(t);
+  const upgrade=installer.decodeChanges(capsule,'install');
+  const expected=Object.fromEntries(Object.keys(upgrade).map(n=>[n,capsule.previous.files[n]??null]));
+  await assert.rejects(transaction(data,upgrade,expected,{failAfter:5}),/已恢复/);
+  assert.equal(await classify(data,capsule),'previous');await run('install',deps(data));
+  const rollback=installer.decodeChanges(capsule,'rollback');
+  const current=Object.fromEntries(Object.keys(rollback).map(n=>[n,capsule.install[n].sha256]));
+  await assert.rejects(transaction(data,rollback,current,{failAfter:5}),/已恢复/);
+  assert.equal(await classify(data,capsule),'dona');
+});
+test('unknown beta.2 edits block upgrading or rolling back without touching them',async t=>{
+  const data=await previousFixture(t);await fs.appendFile(await target(data,'app/wait_policy.py'),'\n# local edit');
+  for(const mode of ['install','rollback','restore'])await assert.rejects(run(mode,deps(data)),/本机修改/);
+  assert.equal(await classify(data,capsule),'modified');
 });
 test('restore upstream removes only added dona modules and preserves user data',async t=>{
   const data=await fixture(t,'dona');const d=deps(data);

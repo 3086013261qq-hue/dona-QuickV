@@ -1,0 +1,141 @@
+--- a/app/wait_policy.py
++++ b/app/wait_policy.py
+@@ -9,10 +9,11 @@
+ from failure_status import failure_details, note_failure, note_retry_wait, note_running
+ 
+ DEFAULTS = {"retry_max": 1, "retry_backoff_seconds": 5, "request_timeout_seconds": 120,
+-            "request_deadline_seconds": 180, "stream_deadline_seconds": 900}
++            "request_deadline_seconds": 180, "stream_deadline_seconds": 900,
++            "stream_idle_timeout_seconds": 300}
+ BOUNDS = {"retry_max": (0, 2), "retry_backoff_seconds": (0, 30),
+           "request_timeout_seconds": (30, 120), "request_deadline_seconds": (30, 300),
+-          "stream_deadline_seconds": (120, 900)}
++          "stream_deadline_seconds": (120, 900), "stream_idle_timeout_seconds": (30, 600)}
+ 
+ 
+ def effective_value(key, value):
+@@ -138,9 +139,8 @@
+                             duration_ms=max(0, int((self.clock() - getattr(self, "attempt_started", self.started)) * 1000)))
+ 
+     async def wait(self, awaitable, *, idle_deadline=None):
+-        seconds = min(self.remaining(), self.policy["request_timeout_seconds"])
+-        if idle_deadline is not None:
+-            seconds = min(seconds, max(0.0, idle_deadline - self.clock()))
++        seconds = min(self.remaining(), self.policy["request_timeout_seconds"] if idle_deadline is None
++                      else max(0.0, idle_deadline - self.clock()))
+         try:
+             return await asyncio.wait_for(awaitable, timeout=seconds)
+         except asyncio.TimeoutError:
+@@ -190,7 +190,8 @@
+                 return
+             if has_progress(chunk):
+                 budget.report_progress()
+-                idle_deadline = budget.clock() + budget.policy["request_timeout_seconds"]
++                idle_deadline = budget.clock() + (budget.policy.get("stream_idle_timeout_seconds", 300)
++                    if budget.streaming else budget.policy["request_timeout_seconds"])
+             yield chunk
+     finally:
+         if iterator is not None and hasattr(iterator, "aclose"):
+@@ -397,7 +398,8 @@
+                         return
+                     if sse_has_progress(chunk):
+                         self.budget.report_progress()
+-                        idle_deadline = self.budget.clock() + self.budget.policy["request_timeout_seconds"]
++                        idle_deadline = self.budget.clock() + (self.budget.policy.get("stream_idle_timeout_seconds", 300)
++                            if self.budget.streaming else self.budget.policy["request_timeout_seconds"])
+                     yield chunk
+             except Exception as error:
+                 self.budget.finished(remember_failure(self.budget, error).code)
+--- a/app/config.py
++++ b/app/config.py
+@@ -107,6 +107,7 @@
+     "retry_max": 1,
+     "retry_backoff_seconds": 5,
+     "request_timeout_seconds": 120,
++    "stream_idle_timeout_seconds": 300,
+     "request_deadline_seconds": 180,
+     "stream_deadline_seconds": 900,
+     "cross_channel_fallback": True,
+--- a/app/main.py
++++ b/app/main.py
+@@ -971,14 +971,15 @@
+         <div class="grid grid-cols-2 gap-3">
+           <div><label for="retry_max" class="lbl mb-1">失败后最多重试（0–2 次）</label><input id="retry_max" type="number" min="0" max="2" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
+           <div><label for="retry_backoff_seconds" class="lbl mb-1">基础退避（0–30 秒）</label><input id="retry_backoff_seconds" type="number" min="0" max="30" step="any" class="inp" disabled oninput="retryDraftChanged()"></div>
+-          <div><label for="request_timeout_seconds" class="lbl mb-1">单次等待（30–120 秒）</label><input id="request_timeout_seconds" type="number" min="30" max="120" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
++          <div><label for="request_timeout_seconds" class="lbl mb-1">首段 / 非流单次（30–120 秒）</label><input id="request_timeout_seconds" type="number" min="30" max="120" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
++          <div><label for="stream_idle_timeout_seconds" class="lbl mb-1">流式中途空闲（30–600 秒）</label><input id="stream_idle_timeout_seconds" type="number" min="30" max="600" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
+           <div><label for="request_deadline_seconds" class="lbl mb-1">非流整轮（30–300 秒）</label><input id="request_deadline_seconds" type="number" min="30" max="300" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
+           <div><label for="stream_deadline_seconds" class="lbl mb-1">真流整轮（120–900 秒）</label><input id="stream_deadline_seconds" type="number" min="120" max="900" step="1" class="inp" disabled oninput="retryDraftChanged()"></div>
+         </div>
+         <p id="retry-effective" class="text-xs text-neutral-600 mt-3 leading-relaxed" style="white-space:pre-line" aria-live="polite">正在读取生效限制…</p>
+         <p id="retry-adjusted" class="text-xs text-amber-700 mt-2" role="status"></p>
+         <p id="retry-draft" class="text-xs text-neutral-500 mt-2" role="status"></p>
+-        <p class="text-xs text-neutral-600 mt-3 leading-relaxed"><b>非流/假流</b>：单次等待指完整生成结果，不是首字；整轮限制包括重试和等待。<b>普通真流</b>：单次限制用于等待首个有效上游内容，以及后续有效内容之间的闲置。首个有效内容出现前还受“非流整轮”预算约束，重试不重置；出现后沿用真流整轮上限，仍从本轮开始计时。有效内容可能是思考或工具调用，不代表正文已经返回。长内容可考虑普通真流；假流心跳和空事件不算有效上游进展。</p>
++        <p class="text-xs text-neutral-600 mt-3 leading-relaxed"><b>非流/假流</b>：单次等待指完整生成结果，不是首字；整轮限制包括重试和等待。<b>普通真流</b>：首段使用单次限制，收到有效上游内容后使用独立中途空闲限制。首个有效内容出现前还受“非流整轮”预算约束，重试不重置；出现后沿用真流整轮上限，仍从本轮开始计时。有效内容可能是思考或工具调用，不代表正文已经返回。长内容可考虑普通真流；假流心跳和空事件不算有效上游进展。</p>
+         <p class="text-xs text-neutral-600 mt-2 leading-relaxed"><b>429</b> 可能表示限流、配额不足或拥堵。上游要求等待时不会提前重试；等待要求超过本轮剩余时间会直接结束并返回 429。增加重试不保证成功。<b>PVP</b> 使用独立的尝试次数与整轮时限，可在「数据概览」查看状态或停止竞速。</p>
+             <div class="set-row pt-2.5 border-t divider-line">
+               <span class="set-lbl">允许跨通道兜底重试（Key ↔ Cookie）<span class="helpq" onclick="hlp(this,'h_ccf')">?</span></span>
+@@ -1663,7 +1664,8 @@
+ const RETRY_FIELDS={
+   retry_max:{label:'最多重试次数',min:0,max:2,integer:true},
+   retry_backoff_seconds:{label:'基础退避',min:0,max:30,integer:false},
+-  request_timeout_seconds:{label:'单次等待',min:30,max:120,integer:true},
++  request_timeout_seconds:{label:'首段 / 非流单次',min:30,max:120,integer:true},
++  stream_idle_timeout_seconds:{label:'流式中途空闲',min:30,max:600,integer:true},
+   request_deadline_seconds:{label:'非流整轮等待',min:30,max:300,integer:true},
+   stream_deadline_seconds:{label:'真流整轮等待',min:120,max:900,integer:true},
+ };
+@@ -1719,7 +1721,7 @@
+     input.disabled=false;
+   });
+   const p=CURRENT_RETRY_POLICY;
+-  $('retry-effective').textContent='当前生效：失败后最多重试 '+p.retry_max+' 次，基础退避 '+p.retry_backoff_seconds+' 秒。\n非流/假流：每次完整结果最多等 '+p.request_timeout_seconds+' 秒；整轮最多 '+p.request_deadline_seconds+' 秒。\n普通真流：等待首个有效上游内容、后续有效内容间闲置各最多 '+p.request_timeout_seconds+' 秒。首个有效内容前整轮最多 '+p.request_deadline_seconds+' 秒（重试不重置）；出现后整轮上限为 '+p.stream_deadline_seconds+' 秒，仍从本轮开始计时。各限制先到者结束。';
++  $('retry-effective').textContent='当前生效：失败后最多重试 '+p.retry_max+' 次，基础退避 '+p.retry_backoff_seconds+' 秒。\n非流/假流：每次完整结果最多等 '+p.request_timeout_seconds+' 秒；整轮最多 '+p.request_deadline_seconds+' 秒。\n普通真流：等待首个有效上游内容最多 '+p.request_timeout_seconds+' 秒；后续有效内容间闲置最多 '+p.stream_idle_timeout_seconds+' 秒。首个有效内容前整轮最多 '+p.request_deadline_seconds+' 秒（重试不重置）；出现后整轮上限为 '+p.stream_deadline_seconds+' 秒，仍从本轮开始计时。各限制先到者结束。';
+   $('retry-adjusted').textContent=settings.limits_adjusted===true?'旧设置超出当前范围，后台已按上方有效限制执行；保存可写入当前值。':'';
+   $('settings-save').disabled=SETTINGS_SAVING;
+   retryDraftChanged();
+--- a/plugin/lib/wait-settings.cjs
++++ b/plugin/lib/wait-settings.cjs
+@@ -7,6 +7,7 @@
+   retry_max: [0, 2],
+   retry_backoff_seconds: [0, 30],
+   request_timeout_seconds: [30, 120],
++  stream_idle_timeout_seconds: [30, 600],
+   request_deadline_seconds: [30, 300],
+   stream_deadline_seconds: [120, 900],
+   pvp_max_attempts: [1, 8],
+--- a/plugin/public/app.js
++++ b/plugin/public/app.js
+@@ -51,6 +51,7 @@
+   }
+   const waitFields = {
+     retry_max: [0, 2], retry_backoff_seconds: [0, 30], request_timeout_seconds: [30, 120],
++    stream_idle_timeout_seconds: [30, 600],
+     request_deadline_seconds: [30, 300], stream_deadline_seconds: [120, 900],
+     pvp_max_attempts: [1, 8], pvp_deadline_seconds: [30, 300],
+   };
+--- a/plugin/public/index.html
++++ b/plugin/public/index.html
+@@ -126,8 +126,11 @@
+             <label class="retry-field" for="retry-retry_backoff_seconds">重试退避时间 <span>0–30 秒</span>
+               <input id="retry-retry_backoff_seconds" type="number" inputmode="decimal" min="0" max="30" step="any" disabled>
+             </label>
+-            <label class="retry-field" for="retry-request_timeout_seconds">单次等待上限 <span>30–120 秒</span>
++            <label class="retry-field" for="retry-request_timeout_seconds">首段 / 非流单次等待 <span>30–120 秒</span>
+               <input id="retry-request_timeout_seconds" type="number" inputmode="numeric" min="30" max="120" step="1" disabled>
++            </label>
++            <label class="retry-field" for="retry-stream_idle_timeout_seconds">流式中途空闲上限 <span>30–600 秒</span>
++              <input id="retry-stream_idle_timeout_seconds" type="number" inputmode="numeric" min="30" max="600" step="1" disabled>
+             </label>
+             <label class="retry-field" for="retry-request_deadline_seconds">非流式整轮上限 <span>30–300 秒</span>
+               <input id="retry-request_deadline_seconds" type="number" inputmode="numeric" min="30" max="300" step="1" disabled>
+@@ -135,7 +138,7 @@
+             <label class="retry-field" for="retry-stream_deadline_seconds">真流式整轮上限 <span>120–900 秒</span>
+               <input id="retry-stream_deadline_seconds" type="number" inputmode="numeric" min="120" max="900" step="1" disabled>
+             </label>
+-            <p class="muted small">单次上限限制非流式回复或真流式的首段与中途空闲等待。整轮上限包括重试与退避时间。</p>
++            <p class="muted small">首段 / 非流单次上限不变；真流式收到有效上游内容后使用独立中途空闲上限。整轮上限包括重试与退避时间；保活不算进展。</p>
+           </fieldset>
+           <fieldset>
+             <legend>4A PVP 竞速</legend>

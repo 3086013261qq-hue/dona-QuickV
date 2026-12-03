@@ -85,23 +85,26 @@ async function classify(data, capsule) {
   const version = await marker(data);
   if (version === null) return 'missing';
   if (version !== '0.6.5') return 'other';
-  let original = true, installed = true;
+  let original = true, installed = true, previous = Boolean(capsule.previous);
   for (const [name, baseline] of Object.entries(capsule.baseline)) {
     const actual = await readDigest(await target(data, name));
     original &&= actual === baseline;
     installed &&= actual === (Object.hasOwn(capsule.install, name) ? capsule.install[name].sha256 : baseline);
+    previous &&= actual === (capsule.previous?.files[name] ?? null);
   }
   for (const [name, item] of Object.entries(capsule.install)) {
     if (Object.hasOwn(capsule.baseline, name)) continue;
     const actual = await readDigest(await target(data, name));
     original &&= actual === null;
     installed &&= actual === item.sha256;
+    previous &&= actual === (capsule.previous?.files[name] ?? null);
   }
-  return original ? 'upstream' : installed ? 'dona' : 'modified';
+  return original ? 'upstream' : installed ? 'dona' : previous ? 'previous' : 'modified';
 }
 function decodeChanges(capsule, mode) {
   if (capsule.schema !== 1 || capsule.version !== RELEASE.version || !capsule.baseline || !capsule.install || !capsule.restore) throw new Error('安装清单版本不符。');
-  const source = mode === 'restore' ? capsule.restore : capsule.install;
+  const source = mode === 'restore' ? capsule.restore : mode === 'rollback' ? capsule.rollback : capsule.install;
+  if (!source || typeof source !== 'object') throw new Error('该安装包没有对应恢复清单。');
   const changes = {};
   for (const [name, item] of Object.entries(source)) {
     if (!Object.hasOwn(capsule.install, name) || !Object.hasOwn(capsule.restore, name)) throw new Error('还原清单边界不符。');
@@ -159,7 +162,7 @@ async function transaction(data, changes, expected, { failAfter = -1 } = {}) {
   }
 }
 async function run(mode = 'install', deps = {}) {
-  if (!['install','status','restore'].includes(mode)) throw new Error('只支持 install、status、restore。');
+  if (!['install','status','restore','rollback'].includes(mode)) throw new Error('只支持 install、status、restore、rollback。');
   if (!RELEASE) throw new Error('请使用 Release 中已生成的安装入口。');
   const report = deps.report || console.log;
   if (!deps.skipPlatform && !supportedPlatform()) throw new Error('请在安卓 ARM64 的 SillyDroid → 设置 → 内置终端使用 Node.js 18+ 运行。');
@@ -172,11 +175,12 @@ async function run(mode = 'install', deps = {}) {
   const capsule = JSON.parse((await fetch(RELEASE.capsule, report)).toString('utf8'));
   const changes = decodeChanges(capsule, mode);
   let kind = await classify(data, capsule);
-  report('当前状态：' + ({missing:'未安装',upstream:'原版 0.6.5',dona:'当前 dona 测试版本',other:'其他原版版本',modified:'文件存在额外修改，无法直接替换'}[kind]));
+  report('当前状态：' + ({missing:'未安装',upstream:'原版 0.6.5',dona:'当前 dona 测试版本',previous:'已验收 dona 0.1.0-beta.2',other:'其他原版版本',modified:'文件存在额外修改，无法直接替换'}[kind]));
   if (mode === 'status') return kind;
-  if ((kind === 'dona' && mode === 'install') || (kind === 'upstream' && mode === 'restore')) { report('当前文件已是目标版本，无需重复安装。');return kind; }
+  if ((kind === 'dona' && mode === 'install') || (kind === 'upstream' && mode === 'restore') || (kind === 'previous' && mode === 'rollback')) { report('当前文件已是目标版本，无需重复安装。');return kind; }
   if (kind === 'modified') throw new Error('为保留本机修改已停止。请先用已核验原版 0.6.5 安装器修复，然后重试。');
-  if (mode === 'restore' && kind !== 'dona') throw new Error('仅能将本测试版恢复为原版 0.6.5。未删除任何用户数据。');
+  if (mode === 'restore' && !['dona','previous'].includes(kind)) throw new Error('仅能将已知 dona 版本恢复为原版 0.6.5。未删除任何用户数据。');
+  if (mode === 'rollback' && (kind !== 'dona' || !capsule.previous)) throw new Error('仅支持本实验版回退到已验收 beta.2。');
   const installer = await fetch(RELEASE.installer, report);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dona-qv-'));
   const file = path.join(dir, 'installer.cjs');
@@ -203,12 +207,12 @@ async function run(mode = 'install', deps = {}) {
       await assertStopped(data, core);
       if (await classify(data,capsule) !== kind) throw new Error('安装文件已变化，请重试。');
       const expected = {};
-      for (const name of Object.keys(changes)) expected[name] = mode === 'restore' ? capsule.install[name].sha256 : capsule.baseline[name] ?? null;
-      report(mode === 'restore' ? '正在恢复原版文件；聊天、凭据与配置保持原样…' : '现有 0.6.5 与运行环境校验通过，正在安装美化和播报适配；不重新下载运行环境与 Python 依赖…');
+      for (const name of Object.keys(changes)) expected[name] = kind === 'previous' ? capsule.previous.files[name] ?? null : kind === 'dona' ? capsule.install[name]?.sha256 ?? capsule.baseline[name] ?? null : capsule.baseline[name] ?? null;
+      report(mode === 'restore' ? '正在恢复原版文件；聊天、凭据与配置保持原样…' : mode === 'rollback' ? '正在恢复已验收 beta.2 的静态文件；配置和运行环境保持原样…' : '现有 0.6.5 与运行环境校验通过，正在安装等待策略和面板适配；不重新下载运行环境与 Python 依赖…');
       await transaction(data, changes, expected);
       report('完成。请重启 SillyDroid 酒馆服务。' + (mode === 'restore' ? '可在酒馆助手中单独关闭或删除播报脚本。' : '播报脚本请另行导入酒馆助手。'));
     } finally { await unlock(); }
-    return mode === 'restore' ? 'upstream' : 'dona';
+    return mode === 'restore' ? 'upstream' : mode === 'rollback' ? 'previous' : 'dona';
   } finally {
     // Only the single private directory created above can be removed.
     if (path.dirname(dir) !== path.resolve(os.tmpdir()) || !path.basename(dir).startsWith('dona-qv-')) throw new Error('临时目录边界异常。');

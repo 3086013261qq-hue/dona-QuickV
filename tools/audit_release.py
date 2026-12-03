@@ -26,7 +26,7 @@ def scan(data,upstream_static_client=False):
             if upstream_static_client and index==0 and hashlib.sha256(data).hexdigest()=='723165ab6ca341d48c95e7d26a6bfffe6680c925718fe87dec151d5a45438b6e':continue
             raise ValueError('Potential credential signature: publication blocked; no matched value printed')
 
-def audit(output=ROOT/'.local/beta'):
+def audit(output=ROOT/'.local/beta-011'):
     policy=json.loads((ROOT/'release-policy.json').read_text(encoding='utf-8'))
     if policy.get('public_distribution_authorized') is not True or policy.get('upstream_runtime_redistribution') is not False:raise ValueError('Public distribution authorization not recorded')
     git=lambda *args:subprocess.check_output(['git',*args],cwd=ROOT)
@@ -58,8 +58,8 @@ def audit(output=ROOT/'.local/beta'):
         data.decode('utf-8') # Embedded assets must be source and notices, not third-party binaries.
     for name,(data,_) in build.overlay_files(release).items():scan(data,upstream_static_client=name=='app/cookie_auth.py');data.decode('utf-8')
     capsule=json.loads((output/'dona-maintenance.json').read_text())
-    for mode in ['install','restore']:
-        for name,item in capsule[mode].items():
+    for mode in ['install','restore','rollback']:
+        for name,item in capsule.get(mode,{}).items():
             if item is None:continue
             if not name.startswith(('plugin/','extension/','app/')):raise ValueError('Unreviewed maintenance target')
             data=base64.b64decode(item['base64'],validate=True);scan(data);data.decode('utf-8')

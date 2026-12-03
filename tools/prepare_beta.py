@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
 import build_release as build
 
-VERSION='0.1.0-beta.2'
+VERSION='0.1.1-beta.1'
 REPO='3086013261qq-hue/dona-QuickV'
 TAG='v'+VERSION
 BASE=f'https://github.com/{REPO}/releases/download/{TAG}/'
@@ -36,8 +36,17 @@ def command(url,digest,size,mode='install'):
 def prepare(installer,output):
     output.mkdir(parents=True,exist_ok=True)
     _,original=build.load_release(installer)
-    # Existing baseline builder remains untouched; preserve its business files and tests.
-    built,_=build.build(installer,ROOT/'.local/release')
+    # Preserve the accepted beta.2 byte-for-byte and build the opt-in policy separately.
+    previous,_=build.build(installer,ROOT/'.local/release')
+    previous_cjs=ROOT/'.local/release/install-quick-v-0.6.5-dona-0.1.0.cjs'
+    if sha(previous_cjs.read_bytes())!='895d1e4d6f5c80bade1d5c8096366194ac764c40ad65bcb7fdc615eeb5ba69de':
+        raise ValueError('Accepted beta.2 installer changed')
+    built,report=build.build(installer,ROOT/'.local/release-011',stream_idle=True)
+    report['baselineCommit']='28e3c5a43035d0ea5d165bde41646cc2720a016a'
+    report['changedFromBeta2']={'application':['app/wait_policy.py','app/config.py','app/main.py','app/http_options.py'],
+                              'embedded':['plugin/lib/wait-settings.cjs','plugin/public/app.js','plugin/public/index.html']}
+    report['tests']='beta.2 Android core accepted 2026-11-27; this experimental policy Android acceptance pending. See testing.md.'
+    write_json(output/'build-report.json',report)
     original_overlay=build.overlay_files(original)
     updated_overlay=build.overlay_files(built)
     baseline={}
@@ -59,15 +68,18 @@ def prepare(installer,output):
             restore[name]=encoded(original_overlay[name][0]) if name in original_overlay else None
     capsule=dict(schema=1,version=VERSION,upstreamVersion='0.6.5',baseline=baseline,install=changes,restore=restore,
                  runtime={key:original[key] for key in ['apk','assets','reuseCoreFiles','reuseLinks']})
+    previous_files={n:build.verified(m) for n,m in previous['files'].items() if n.startswith(('plugin/','extension/'))}
+    previous_files.update({n:d for n,(d,_) in build.overlay_files(previous).items() if n.startswith('app/')})
+    capsule['previous']={'version':'0.1.0-beta.2','files':{n:sha(d) for n,d in previous_files.items()}}
+    capsule['rollback']={n:encoded(previous_files[n]) if n in previous_files else None for n in changes}
     write_json(output/'dona-maintenance.json',capsule)
-    old=ROOT/'.local/release'/f'install-quick-v-0.6.5-dona-{build.REVISION}.cjs'
+    old=ROOT/'.local/release-011/install-quick-v-0.6.5-dona-0.1.1.cjs'
     cjs=output/f'install-quick-v-0.6.5-dona-{VERSION}.cjs'
     shutil.copyfile(old,cjs)
     metadata=dict(version=VERSION,repository=REPO,baseUrl=BASE,installer=spec(cjs),capsule=spec(output/'dona-maintenance.json'))
-    if (ROOT/'docs/resource-status.json').exists():
-        status=json.loads((ROOT/'docs/resource-status.json').read_text(encoding='utf-8'))
-        metadata['freshInstall']={'ready':status['freshInstallReady'],'checkedDate':status['checkedDate'],
-             'status':'resources-verified' if status['freshInstallReady'] else 'upstream-resources-unavailable-in-development-environment'}
+    metadata['freshInstall']={'ready':True,'checkedDate':'2026-11-27',
+         'status':'beta.2-core-installation-accepted-on-user-android-device',
+         'experimentalPolicyAndroidVerified':False}
     template=(ROOT/'delivery/install.cjs').read_text(encoding='utf-8')
     if template.count('const RELEASE = null;')!=1:raise ValueError('Bootstrap template contract changed')
     bootstrap=template.replace('const RELEASE = null;','const RELEASE = '+json.dumps(metadata,ensure_ascii=False,separators=(',',':'))+';')
@@ -113,7 +125,7 @@ def prepare(installer,output):
     imports=ROOT/f'frontend/broadcast/imports/{TAG}.json';imports.parent.mkdir(parents=True,exist_ok=True);write_json(imports,item)
     shutil.copyfile(imports,output/'dona-broadcast.tavern-helper.json')
     shutil.copyfile(cloud,output/'dona-cloud-loader.js')
-    commands={mode:command(BASE+boot.name,sha(boot.read_bytes()),boot.stat().st_size,mode) for mode in ['install','status','restore']}
+    commands={mode:command(BASE+boot.name,sha(boot.read_bytes()),boot.stat().st_size,mode) for mode in ['install','status','restore','rollback']}
     write_json(output/'commands.json',commands)
     template=ROOT/'docs/README.template.md'
     if template.exists():
@@ -123,7 +135,7 @@ def prepare(installer,output):
     for name in ['installation.md','third-party-notices.md','testing.md','release-notes.md','resources.md','resource-status.json']:
         if (ROOT/'docs'/name).exists():shutil.copyfile(ROOT/'docs'/name,output/name)
     shutil.copyfile(ROOT/'.local/release/UPSTREAM-LICENSE',output/'UPSTREAM-LICENSE')
-    files=[cjs.name,'install-dona.cjs','dona-maintenance.json','version.json','commands.json','dona-broadcast.js',
+    files=[cjs.name,'install-dona.cjs','dona-maintenance.json','version.json','commands.json','build-report.json','dona-broadcast.js',
            'dona-broadcast.tavern-helper.json','dona-cloud-loader.js','UPSTREAM-LICENSE','installation.md','third-party-notices.md','testing.md','release-notes.md','resources.md','resource-status.json']
     files=[name for name in files if (output/name).is_file()]
     archive=output/f'quick-v-0.6.5-dona-{VERSION}.zip'
@@ -139,5 +151,5 @@ def prepare(installer,output):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--installer',type=Path,default=ROOT/'install-0.6.5.cjs')
-    parser.add_argument('--output',type=Path,default=ROOT/'.local/beta')
+    parser.add_argument('--output',type=Path,default=ROOT/'.local/beta-011')
     args=parser.parse_args();prepare(args.installer,args.output)

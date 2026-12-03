@@ -7,7 +7,7 @@ import threading
 from playwright.sync_api import sync_playwright,expect
 
 ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'.local/beta'
+OUT=ROOT/'.local/beta-011'
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 

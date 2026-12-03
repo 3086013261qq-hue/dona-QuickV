@@ -1,0 +1,8 @@
+{
+  "app/wait_policy.py": "6097fe1903fde080bab680eaff27aa364241d309b320a8d4c25fbb99032724fa",
+  "app/config.py": "feeb24ca13829f64051324e1bd926562d167412d8ea14d98c0921a97427fc5d2",
+  "app/main.py": "d47361ef024a37f88eacd1fb5d46c3700e7b834b20182c4ed1b9bee041991e1c",
+  "plugin/lib/wait-settings.cjs": "fdf4079c60a27591945bf56b35b2bd9b2e096015a12627dcb389d982347ffb4c",
+  "plugin/public/app.js": "f6b1e601dedfa92f4515ef7635f5365acb15ab807181a6f13112a9320561b025",
+  "plugin/public/index.html": "30f07feb9283aae156edfd5b283fc705d26fba085a4a4bf62bebff6a84e66736"
+}
